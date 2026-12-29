@@ -45,6 +45,91 @@ The codebase currently supports the following architectures:
 
 ---
 
+## AVX2 CPU Kernels
+
+NanoQuant's kernels also run **entirely on CPU** with Intel AVX2 — no GPU, no CUDA
+toolkit, no runtime dependency beyond PyTorch. The implementation lives in
+`src/nanoquant/kernel/avx2/` and registers CPU dispatch impls for the same
+`binary_kernels::` ops the CUDA backend uses, so tensors dispatch per-device
+automatically (CUDA tensors → CUDA kernels, CPU tensors → AVX2 kernels).
+
+### What runs where
+
+| Inference phase | CUDA path | AVX2 path |
+|---|---|---|
+| Decode / generation (`gemv`) | `cuda/gemv_kernel.cu` | `avx2/gemv_avx2.cpp` |
+| Prefill (`marlin` GEMM) | `cuda/gemm_kernel.cu` (Marlin) | `avx2/marlin_avx2.cpp` |
+
+### How it works
+
+The quantized math is *sign-matmul*: every weight is one bit, and
+"dequantization" is an XOR of the packed sign bits into a float operand's
+sign bits — no multiply is ever performed by the weight. The kernels exploit
+this directly:
+
+* **Sign expansion via a 256-entry LUT** of per-lane sign-bit masks
+  (`0x80000000`), XORed into the activation/accumulator vectors with
+  `_mm256_xor_si256` (a single `_pext_u32` BMI2 instruction gathers each row's
+  8 sign bits, with a pre-permuted LUT absorbing `pext`'s bit ordering).
+* **Row-blocking + operand hoisting** — the K-group loop is outermost and the
+  fp32 operand (`scale_g ⊙ x` in stage 1, `interm` in stage 2) is hoisted once
+  per K-group and shared across a block of 64 output rows (GEMV) / 12
+  register-resident accumulators (GEMM), eliminating redundant loads and
+  keeping 12 of AVX2's 16 ymm registers busy as accumulators.
+* **fp32 accumulation** with CUDA-mirrored clamping semantics
+  (`±64504` on the GEMV narrow, `±65504` on the GEMM narrow); the attention
+  core can run in fp32 (torch CPU SDPA is fastest there).
+* **Scalar fallback**: `NANOQUANT_CPU_FORCE_SCALAR=1` forces a lane-by-lane
+  version of the identical algorithm — bitwise-equal to the SIMD path, which
+  is exactly what the test suite asserts.
+* The Marlin-packed bit layout (CUDA tile permutation + permuted scales) is
+  consumed directly: a validated inverse permutation decodes packed weights
+  once per weight tensor (content-hash verified cache), so both backends read
+  the same checkpoint format.
+
+### Build
+
+```bash
+# Linux (gcc/clang) — or use the Docker image (docker/Dockerfile.avx2)
+cd src/nanoquant/kernel/avx2
+python setup.py build_ext --inplace
+
+# Windows (MSVC Build Tools 2022)
+cl /O2 /std:c++20 /arch:AVX2 ...
+```
+
+Requires an AVX2 + FMA + F16C + BMI2 CPU (Intel Haswell 2013 or later, AMD
+Zen or later).
+
+### Verified parity
+
+The port is held to the CUDA kernels as the gold reference — the CUDA sources
+are untouched (a sha256 manifest enforces this) and a 6-phase test suite
+(`tests/avx2/`, 142 tests) asserts:
+
+* scalar-vs-SIMD **bitwise** equality, and bitwise invariance across
+  `OMP_NUM_THREADS`
+* packing-contract spike tests (exact bit positions of both packed layouts)
+* fp64-oracle sweeps, shape sweeps, ~1,500 fuzz cases, CUDA golden parity
+* end-to-end `NanoQuantLinear` integration, safetensors loading, and
+  state-dict round-trips
+
+### End-to-end demo
+
+A quantized **Gemma-3-1B-it** checkpoint (calibrated on the
+[RazorCal](https://huggingface.co/datasets/Nickyang/RazorCal) corpus) and a
+turnkey chat Space run on free 2-vCPU CPU-only hardware:
+
+* Checkpoint: [pranavupadhyaya52/gemma-3.2-1b-nanoquant](https://huggingface.co/pranavupadhyaya52/gemma-3.2-1b-nanoquant)
+* Chat demo: [pranavupadhyaya52/nanoquant-gemma-cpu](https://huggingface.co/spaces/pranavupadhyaya52/nanoquant-gemma-cpu)
+
+Measured on a 4-core Haswell desktop (i7-4770, DDR3): decode 0.67 → **2.96
+tok/s** (GEMV path, 4.4×) and **0.21 → 1.86 tok/s** (GEMM path, 8.9×) through
+row-blocking, operand hoisting, BMI2 bit-gathering, register-blocked
+accumulators, and a per-weights unpack cache — all bitwise-verified.
+
+---
+
 ## 📦 Installation
 
 ```bash
