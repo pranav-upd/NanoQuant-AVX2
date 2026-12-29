@@ -315,10 +315,38 @@ def get_compressed_state_dict(model: nn.Module):
     return final_state_dict
 
 
-def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Dict[str, Any]:
-    t0 = time.time()
-    if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"Could not find model weights at {checkpoint_path}")
+def _load_state_dict_raw(checkpoint_path: str):
+    """Load a checkpoint file as a state dict. Supports torch .pt/.bin
+    checkpoints and safetensors files (and directories containing
+    model.safetensors / model_state.pt)."""
+    if os.path.isdir(checkpoint_path):
+        sf = os.path.join(checkpoint_path, "model.safetensors")
+        pt = os.path.join(checkpoint_path, "model_state.pt")
+        if os.path.exists(sf):
+            from safetensors.torch import load_file
+
+            sd = load_file(sf)
+            metadata = {}
+            try:
+                from safetensors import safe_open
+
+                with safe_open(sf, framework="pt") as f:
+                    metadata = f.metadata() or {}
+            except Exception:
+                pass
+            # drop duplicates recorded at save time (tied weights etc.)
+            for to_remove, kept in metadata.items():
+                if to_remove in ("format",) or to_remove not in sd:
+                    continue
+                kept_tensor = sd.get(kept)
+                if kept_tensor is not None:
+                    sd[to_remove] = kept_tensor
+            return sd
+        if os.path.exists(pt):
+            checkpoint_path = pt
+        else:
+            raise FileNotFoundError(
+                f"No model.safetensors / model_state.pt in {checkpoint_path}")
 
     # torch.load with best-effort fast/safe options (mmap/weights_only when available)
     sig = inspect.signature(torch.load)
@@ -336,6 +364,15 @@ def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Di
             sd = torch.load(checkpoint_path, **kwargs)
         else:
             raise
+    return sd
+
+
+def _load_and_process_state_dict(checkpoint_path: str, dtype: torch.dtype) -> Dict[str, Any]:
+    t0 = time.time()
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Could not find model weights at {checkpoint_path}")
+
+    sd = _load_state_dict_raw(checkpoint_path)
 
     if not isinstance(sd, dict):
         raise TypeError(f"Expected a state_dict dict from {checkpoint_path}, got {type(sd)}")

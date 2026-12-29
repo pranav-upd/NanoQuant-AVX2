@@ -1,0 +1,62 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+#   gold : CUDA image — generates parity goldens once, then proves the CUDA
+#          backend stays intact. Run with `docker compose run --rm gold ...`
+#   avx2 : CPU-only image — runs the whole AVX2 phase suite against cached
+#          goldens; needs a real AVX2-capable host (no emulation).
+#
+# From the repo root:
+#   docker compose -f docker/docker-compose.yml build
+#   docker compose -f docker/docker-compose.yml run --rm gold \
+#       python tests/avx2/goldens/generate.py
+#   docker compose -f docker/docker-compose.yml run --rm avx2 \
+#       python -m pytest tests/avx2 -m phase2
+
+x-common: &common
+  working_dir: /repo
+  volumes:
+    - ..:/repo
+  entrypoint: ["/usr/local/bin/entrypoint.sh"]
+
+services:
+  gold:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.gold
+    environment:
+      EXT_KIND: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  avx2:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.avx2
+    environment:
+      EXT_KIND: cpu
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    # cap at 4 threads for reproducible CI runs; raise for perf measurement
+    cpus: 4
+
+  chat:
+    <<: *common
+    image: docker-avx2:latest
+    environment:
+      EXT_KIND: cpu
+      OMP_NUM_THREADS: "8"
+      MKL_NUM_THREADS: "8"
+      HF_TOKEN: ${HF_TOKEN:-}
+    ports:
+      - "7860:7860"
+    command: >
+      streamlit run /repo/scripts/streamlit_app.py
+      --server.address 0.0.0.0 --server.port 7860 --server.headless true

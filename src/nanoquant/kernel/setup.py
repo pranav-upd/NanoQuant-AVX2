@@ -20,6 +20,21 @@ def _find_compiler():
 
 
 def get_arch_list():
+    # Optional explicit override (e.g. "9.0+PTX" for driver-JIT forward compat)
+    env_arch = os.environ.get("TORCH_CUDA_ARCH_LIST")
+    if env_arch:
+        flags = []
+        for item in env_arch.split():
+            item = item.strip()
+            ptx = item.endswith("+PTX")
+            base = (item[:-4] if ptx else item).replace(".", "")
+            if ptx:
+                flags.append(f"-gencode=arch=compute_{base},code=compute_{base}")
+            else:
+                flags.append(f"-gencode=arch=compute_{base},code=sm_{base}")
+        print(f"\n[INFO] TORCH_CUDA_ARCH_LIST override active: {env_arch}\n")
+        return flags
+
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
         arch = f"{major}{minor}"

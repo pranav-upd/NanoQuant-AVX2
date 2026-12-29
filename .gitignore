@@ -2,7 +2,13 @@
 *.png
 *.arrow
 *.pt
+*.safetensors
 *.log
+*.bak
+*.exe
+*.obj
+checkpoints/
+tests/avx2/reports/
 
 
 # Byte-compiled / optimized / DLL files

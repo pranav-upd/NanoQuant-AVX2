@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Samsung Electronics Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import random
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from ..optimi import AdamW
 from ..core.compress_block import (factorize_and_replace, tune_fact, tune_nonfact)
@@ -20,6 +22,82 @@ from ..utils.load_utils import cache_inputs_and_kwargs, load_tokenizer
 from ..utils.utils import (calculate_ranks, cleanup_memory, find_layers, get_decoder_layers, get_layers_to_factorize,
                            set_seed)
 from tqdm import tqdm, trange
+
+
+def _save_partial_checkpoint(model, path: str, next_block: int):
+    """Atomic incremental checkpoint after each compressed block."""
+    from ..utils.load_utils import get_compressed_state_dict
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save({"state_dict": get_compressed_state_dict(model),
+                "next_block": next_block}, tmp)
+    os.replace(tmp, path)
+    print(f"[ckpt] partial checkpoint saved (next_block={next_block})")
+
+
+def _resume_from_partial(model, ckpt_path: str, dtype=torch.bfloat16) -> int:
+    """Load a partial compression checkpoint into `model` (a freshly loaded,
+    uncompressed model). Compressed layers are converted to frozen
+    NanoQuantLinear-inference modules (forward-equivalent to the training
+    reference path). Returns the next block index to compress."""
+    from ..kernel.utils import binary_unpacker
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sd = ckpt["state_dict"]
+    next_block = int(ckpt.get("next_block", 0))
+
+    packed = {k: v for k, v in sd.items() if k.endswith("_packed")}
+    shapes = {k: v for k, v in sd.items() if k.endswith("_shape")}
+    out = {k: v for k, v in sd.items()
+           if not (k.endswith("_packed") or k.endswith("_shape"))}
+    for pk, pv in packed.items():
+        prefix, packed_name = pk.rsplit(".", 1)
+        base = packed_name[:-7]  # strip "_packed"
+        st = shapes.get(f"{prefix}.{base}_shape")
+        if st is None:
+            continue
+        shape = tuple(int(x) for x in (st.tolist() if isinstance(st, torch.Tensor) else st))
+        out[f"{prefix}.{base}"] = binary_unpacker(pv, shape).to(dtype)
+
+    for name, module in model.named_modules():
+        if type(module) is nn.Linear and "lm_head" not in name:
+            base = f"{name}."
+            if (base + "V") in out or (base + "U") in out:
+                module.__class__ = NanoQuantLinear
+                rank = out[base + "V"].shape[0]
+                module.init_for_inference(rank=rank, has_scale_mid=False)
+
+    model.load_state_dict(out, strict=False, assign=True)
+    if hasattr(model, "tie_weights"):
+        try:
+            model.tie_weights()
+        except Exception:
+            pass
+    print(f"[ckpt] resumed partial checkpoint: {next_block} block(s) done")
+    return next_block
+
+
+def _recompute_compressed_inputs(model, q_blocks, original_inputs, kwargs,
+                                 n_blocks: int, n_samples: int, dev: str,
+                                 num_calib_samples: int):
+    """Rebuild the compressed-input tensor for the first `n_blocks` blocks
+    by forwarding calibration samples through the already-compressed layers
+    (chunked batched forwards)."""
+    from ..utils.hf_compat import resolve_layer_kwargs, unwrap_layer_output
+
+    compressed_inputs = original_inputs.clone().detach()
+    chunk = 256
+    with torch.no_grad():
+        for c0 in range(0, min(n_samples, num_calib_samples), chunk):
+            c1 = min(c0 + chunk, n_samples)
+            xs = compressed_inputs[c0:c1].to(dev)
+            for b in range(n_blocks):
+                qb = q_blocks[b].to(dev)
+                xs = unwrap_layer_output(qb(xs, **resolve_layer_kwargs(kwargs, b, model)))
+                q_blocks[b] = qb.cpu()
+            compressed_inputs[c0:c1] = xs.cpu()
+    return compressed_inputs
 
 
 @torch.no_grad()
@@ -52,8 +130,23 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
     # get inputs
     compressed_inputs = original_inputs.clone().detach().cpu()
 
+    # --- incremental checkpointing: resume a partial compression if present ---
+    ckpt_dir = quant_config.get('checkpoint_dir', '') or ''
+    partial_path = os.path.join(ckpt_dir, 'partial.pt') if ckpt_dir else ''
+    resume_block = None
+    if partial_path and os.path.exists(partial_path):
+        print(f"[ckpt] found partial checkpoint: {partial_path}")
+        resume_block = _resume_from_partial(model, partial_path)
+        if resume_block > 0:
+            compressed_inputs = _recompute_compressed_inputs(
+                model, q_blocks, original_inputs, kwargs, resume_block,
+                len(dataloader), dev, quant_config['num_calib_samples'])
+            print(f"[ckpt] recomputed compressed inputs for blocks 0..{resume_block - 1}")
+
     # block reconstruction loop
     for i in trange(len(q_blocks), desc="Compressing Layers"):
+        if resume_block is not None and i < resume_block:
+            continue
         cleanup_memory()
         # move qblock and fp_block to gpu
         q_block = q_blocks[i].to(dev)
@@ -120,6 +213,10 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
 
         del q_block, fp_block, target_outputs
         cleanup_memory()
+
+        # incremental checkpointing after each completed block
+        if partial_path:
+            _save_partial_checkpoint(model, partial_path, i + 1)
 
         test_ppl = evaluate_ppl_after_block(model, model_name=quant_config['model_id'], dev=dev)
         print(f"\t\tBlock {i}: Test Data PPL        = {test_ppl:.3f}")
@@ -192,12 +289,12 @@ def compress_model_recon(model, fp_model, dataloader, quant_config, dev="cuda"):
 
     model.cpu()
 
-    # get fp model logits
+    # Teacher logits are computed ON THE FLY during the KD loop below.
+    # The previous implementation precomputed and cached logits for every
+    # sample: 2048 samples x (1 x seqlen x vocab) bf16 ~ 2 TiB of CPU RAM
+    # for Gemma-class vocabs, which OOMs the container.
     fp_model.eval()
-    teacher_logits_cache = _compute_teacher_logits_cache(
-        fp_model=fp_model,
-        dataloader=dataloader,
-    )
+    fp_model.cuda()
 
     # Identify Pad Token for Masking
     pad_token_id = -100
@@ -258,7 +355,9 @@ def compress_model_recon(model, fp_model, dataloader, quant_config, dev="cuda"):
                 # KD Loss
                 student_outputs = model(batch)
                 student_logits = student_outputs.logits if hasattr(student_outputs, "logits") else student_outputs
-                teacher_logits = teacher_logits_cache[idx].to(dev, non_blocking=True)
+                with torch.no_grad():
+                    teacher_outputs = fp_model(batch)
+                    teacher_logits = teacher_outputs.logits if hasattr(teacher_outputs, "logits") else teacher_outputs
 
                 # Pass logits + mask to KD functions
                 loss = kl_loss_fn(student_logits, teacher_logits, mask)
@@ -277,7 +376,7 @@ def compress_model_recon(model, fp_model, dataloader, quant_config, dev="cuda"):
     # -------------------------------------------
     # 4) Cleanup
     # -------------------------------------------
-    del params_to_tune, optimizer, scheduler, dataloader, teacher_logits_cache
+    del params_to_tune, optimizer, scheduler, dataloader
     cleanup_memory(verbose=True)
 
     for module in model.modules():

@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# Gold image: untouched CUDA kernels used to generate parity goldens and to
+# prove the CUDA backend stays intact while the AVX2 port proceeds.
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --upgrade pip \
+    && python3 -m pip install --index-url https://download.pytorch.org/whl/cu124 torch \
+    && python3 -m pip install pytest numpy
+
+WORKDIR /repo
+ENV PYTHONPATH=/repo/src:/repo/src/nanoquant/kernel
+ENV EXT_KIND=cuda
+
+COPY . /repo
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["bash"]

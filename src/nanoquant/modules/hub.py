@@ -55,6 +55,9 @@ class NanoQuantConfigDataclass:
     calib_strategy: str = "online"
     seqlen: int = 2048
     device_map: str = "cpu"
+    # incremental checkpointing during compression ("" = disabled); when set,
+    # a partial checkpoint is written after every block and resumed on rerun
+    checkpoint_dir: str = ""
     # tune_nonfact
     tune_nonfact: bool = True
     nonfact_lr: float = 1e-4
